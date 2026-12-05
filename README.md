@@ -1,91 +1,80 @@
-# Лабораторна робота 4: Віртуальні потоки та бенчмаркінг
+# Лабораторна робота 5: Інтероп між Java 25 та Kotlin
 
-Проєкт імітує опитування IoT-пристроїв: сервіс паралельно запитує 3 репліки сервера даних
-(`Replica-A`, `Replica-B`, `Replica-C`) і повертає найшвидшу відповідь.
+Проєкт аналізує логи серверів. Він складається з двох шарів:
 
-Інтерфейс `NetworkTelemetryAggregator` має один метод `fetchFastestMetric`:
+- Java (`ua.kpi.comsys.polyglot.java`): моделі даних і репозиторій логів.
+- Kotlin (`ua.kpi.comsys.polyglot.kotlin`): сервіс, який паралельно читає частини логів на корутинах.
 
-1. Перевіряє `SensorQuery`. `deviceId` має відповідати шаблону `DEV-[A-Z0-9]{4,8}`,
-   а `metricType` має бути одним із `TEMPERATURE`, `HUMIDITY`, `PRESSURE`, `VOLTAGE`.
-   Інакше метод кидає `IllegalArgumentException`.
-2. Паралельно опитує 3 репліки. Кожна репліка чекає від 100 до 600 мс (`Thread.sleep`)
-   і повертає `SensorPing` зі значенням у межах діапазону для типу метрики.
-3. Бере першу відповідь, а інші 2 запити скасовує.
-4. Повертає `TelemetryReport` з `traceId` (`"TRACE-IOT-" + UUID`), запитом,
-   найшвидшою відповіддю і загальним часом очікування.
+Клієнт на Java `ua.kpi.comsys.java.HybridApp` викликає Kotlin-код.
 
-Є три реалізації цього інтерфейсу:
+### Java-шар
 
-- `ThreadPoolTelemetryAggregator`: `ThreadPoolExecutor` з фіксованою кількістю потоків ОС.
-  Використовує `invokeAny`, який повертає перший результат і скасовує інші задачі.
-- `CompletableFutureTelemetryAggregator`: `supplyAsync` на фіксованому пулі потоків,
-  `CompletableFuture.anyOf` для першої відповіді і `cancel` для інших.
-  `cancel` не перериває задачу, яка вже виконується, тому такий потік спить до кінця затримки.
-- `VirtualThreadTelemetryAggregator`: `Executors.newVirtualThreadPerTaskExecutor()` і `invokeAny`.
-  Executor створюється для кожного запиту в `try-with-resources`, тому потоки не витікають.
+- `LogChunkRequest` — record з компактним конструктором. `serverId` не може бути `null`,
+  а межі частин мають бути правильні (`0 <= startChunk <= endChunk`).
+- `LogAnalysisReport` — record з кількістю помилок і попереджень.
+- `JavaServerLogRepository.fetchLogChunk` імітує I/O затримку 150–250 мс і повертає частину логу.
+  Якщо сервер або номер частини невідомі, повертає `null`.
+- Пакет позначено `@NullMarked` (JSpecify) у `package-info.java`, а `fetchLogChunk` повертає
+  `@Nullable String`. Тому в Kotlin цей метод має тип `String?`, і без обробки `null`
+  проєкт не компілюється.
 
-Весь код цієї лабораторної знаходиться в пакеті `ua.kpi.comsys.vthreads`.
+### Kotlin-шар
+
+- `ServerTelemetryProcessor.analyzeServerLogs` у `coroutineScope` запускає `async` для кожної частини логу
+  на `LoomDispatcher` (`Executors.newVirtualThreadPerTaskExecutor().asCoroutineDispatcher()`)
+  і чекає на всі через `awaitAll()`. Якщо репозиторій повернув `null`, використовується порожній рядок (`?: ""`).
+  Потім рахує слова `ERROR` і `WARN`.
+- `analyzeLogsAsync` — фасад для Java, який повертає `CompletableFuture`.
+  `@JvmOverloads` створює версії методу для параметрів за замовчуванням, а `@Throws(IOException::class)`
+  додає `throws IOException` у сигнатуру, тому Java-код обробляє цей виняток.
+- Extension-функція `JavaServerLogRepository.clusterBadge()` у файлі `JavaServerLogRepositoryExtensions.kt`.
+  З Java вона викликається як статичний метод `JavaServerLogRepositoryExtensionsKt.clusterBadge(repo)`.
 
 ## Варіант
 
 - Номер залікової книжки: N = 22
 - Варіант: V = N mod 3 = 22 mod 3 = **1**
-- Завдання: варіант 1, симулятор телеметрії та опитувач IoT-пристроїв
+- Завдання: варіант 1, аналітика розподілених логів та телеметрії вузлів
 
 ## Налаштування проєкту
 
 - Система збірки: Gradle (Kotlin DSL, `build.gradle.kts`)
-- Версії бібліотек задані в каталозі версій: `gradle/libs.versions.toml`
+- Плагіни: `java`, `application`, `kotlin("jvm")`
+- Версії бібліотек і плагінів задані в каталозі версій: `gradle/libs.versions.toml`
+- Залежності: JSpecify, `kotlinx-coroutines-core`, `kotlinx-coroutines-jdk8`
 - Бібліотека для тестів: JUnit 5
-- Java 25
+- Java 25 для Java і Kotlin (`jvmToolchain(25)`)
 
 Gradle wrapper вже є в проєкті, тому окремо встановлювати Gradle не потрібно.
 
-## Бенчмарк
-
-Клас `PerformanceBenchmarkMain` по черзі перевіряє всі 3 реалізації:
-
-1. Розігрів: 1 000 запитів.
-2. Замір: 10 000 запитів, які надсилаються одночасно (кожен зі свого віртуального потоку).
-3. Виводить загальний час, пропускну здатність (ops/sec), затримки p50, p95, p99,
-   пікову кількість потоків ОС (`getPeakThreadCount`) і використану пам'ять heap.
-
-Пули для `ThreadPool` і `CompletableFuture` мають по 100 потоків.
-
-Запуск бенчмарку (займає кілька хвилин):
+## Запуск
 
 ```bash
 ./gradlew run
 ```
 
-### Результати
+Результат:
 
-Результати одного запуску на Apple Silicon:
+```
+=== Java 25 - Kotlin Polyglot Interop Application ===
+Extension Result: === CLUSTER: EU-WEST-COMSYS ===
+Processed result; LogAnalysisReport[serverId=SRV-01, totalErrors=3, totalWarnings=3, durationMs=250]
+```
 
-| Підхід | Час | ops/sec | p50, мс | p95, мс | p99, мс | Потоки ОС | Heap, МБ |
-|---|---|---|---|---|---|---|---|
-| ThreadPool (100 потоків) | 65,09 с | 153,6 | 33 096 | 61 650 | 64 238 | 115 | 105 |
-| CompletableFuture (100 потоків) | 91,42 с | 109,4 | 43 889 | 86 109 | 90 269 | 115 | 84 |
-| Virtual Threads | 0,60 с | 16 764,3 | 207 | 420 | 498 | 16 | 157 |
+## Перевірка версії байткоду
 
-### Аналіз
+```bash
+./gradlew build
+javap -v build/classes/kotlin/main/ua/kpi/comsys/polyglot/kotlin/*.class | grep "major version"
+```
 
-- `ThreadPool`: кожен запит займає 3 потоки на час найшвидшої репліки.
-  Одночасно обробляється лише близько 33 запитів, а решта чекає в черзі.
-  Тому затримка зростає до десятків секунд, хоча сама відповідь репліки триває до 600 мс.
-- `CompletableFuture` повільніший за `ThreadPool`: `cancel` не перериває `Thread.sleep`,
-  тому скасовані задачі займають потоки пулу до кінця своєї затримки.
-- `Virtual Threads` обробляють усі 10 000 запитів майже одночасно.
-  Блокуючий `Thread.sleep` звільняє потік ОС, тому вистачає кількох потоків-носіїв.
-  Затримка близька до часу найшвидшої репліки (100–600 мс), а пропускна здатність
-  приблизно в 100 разів більша.
-- Віртуальні потоки використовують трохи більше пам'яті heap, бо стеки 30 000 віртуальних потоків
-  зберігаються в heap. Але кількість потоків ОС у 7 разів менша.
+Для всіх класів результат `major version: 69`, тобто байткод Java 25.
 
 ## Тести
 
-Тести перевіряють усі 3 реалізації: відповідь від однієї з реплік, формат `traceId`,
-діапазон значення і перевірку вхідних даних.
+Тести написані на Java і викликають Kotlin-код так само, як `HybridApp`.
+Вони перевіряють підрахунок `ERROR` і `WARN`, обробку `null` для невідомих частин,
+паралельне читання частин, перевірку вхідних даних і виклик extension-функції.
 
 ## Як запустити тести
 
